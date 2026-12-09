@@ -1,0 +1,40 @@
+name: MetricForge CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test-and-validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Lint with Ruff
+        run: ruff check .
+
+      - name: Run unit tests (pytest)
+        run: pytest
+
+      - name: Run end-to-end local pipeline and dbt tests
+        run: |
+          python scripts/seed_data.py --source local --days 60
+          python pipeline/extract_load.py --source local
+          dbt run --project-dir dbt_project --profiles-dir dbt_project
+          dbt test --project-dir dbt_project --profiles-dir dbt_project
+          python analytics/anomaly_detector.py

@@ -1,0 +1,49 @@
+version: 2
+
+models:
+  - name: dim_entities
+    description: "Conformed dimension of operational business units, channels, and services."
+    columns:
+      - name: entity_id
+        tests:
+          - not_null
+          - unique
+      - name: entity_name
+        tests:
+          - not_null
+      - name: entity_type
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["ecommerce", "erp", "mobile"]
+      - name: region
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["NA", "EMEA", "APAC", "LATAM"]
+
+  - name: fct_daily_metrics
+    description: "Daily Star Schema fact table unifying revenue, order, inventory, and telemetry KPIs."
+    columns:
+      - name: metric_key
+        tests:
+          - not_null
+          - unique
+      - name: metric_date
+        tests:
+          - not_null
+      - name: entity_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_entities')
+              field: entity_id
+      - name: total_orders
+        tests:
+          - not_null
+      - name: gross_revenue
+        tests:
+          - not_null
+      - name: error_rate_pct
+        tests:
+          - not_null

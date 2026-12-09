@@ -1,0 +1,42 @@
+name: Feature Request
+description: Propose a new connector, dbt model, detector, or dashboard feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for proposing an improvement to MetricForge! Check `ROADMAP.md` first to see if this is already tracked.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What operational analytics problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the feature, architecture, or CLI/API design you have in mind.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component Area
+      options:
+        - Data Generator / Connectors
+        - ELT Pipeline (extract_load)
+        - dbt Models & Tests
+        - Anomaly Detection
+        - Streamlit Dashboard
+        - Docs / DevOps / CI
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution Interest
+      options:
+        - label: I am interested in submitting a PR for this feature (e.g., KWoC / GSSoC / Hacktoberfest).

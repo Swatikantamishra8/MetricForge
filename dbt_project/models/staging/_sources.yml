@@ -1,0 +1,13 @@
+version: 2
+
+sources:
+  - name: raw_ops
+    schema: raw
+    description: "Raw operational tables loaded incrementally into DuckDB by pipeline/extract_load.py."
+    tables:
+      - name: orders
+        description: "Raw customer and ERP orders."
+      - name: inventory_movements
+        description: "Raw warehouse inbound, outbound, and adjustment stock movements."
+      - name: system_activity
+        description: "Raw service telemetry events (latency, requests, and errors)."

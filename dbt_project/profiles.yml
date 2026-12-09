@@ -1,0 +1,8 @@
+metricforge:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('METRICFORGE_DUCKDB_PATH', 'data/metricforge.duckdb') }}"
+      schema: main
+      threads: 4

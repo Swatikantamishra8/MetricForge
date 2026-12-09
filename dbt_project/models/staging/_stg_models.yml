@@ -1,0 +1,63 @@
+version: 2
+
+models:
+  - name: stg_orders
+    description: "Cleaned and standardized operational orders."
+    columns:
+      - name: order_id
+        tests:
+          - not_null
+          - unique
+      - name: entity_id
+        tests:
+          - not_null
+      - name: order_date
+        tests:
+          - not_null
+      - name: order_status
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["completed", "pending", "cancelled", "refunded"]
+      - name: total_amount
+        tests:
+          - not_null
+
+  - name: stg_inventory_movements
+    description: "Cleaned warehouse inventory stock movements."
+    columns:
+      - name: movement_id
+        tests:
+          - not_null
+          - unique
+      - name: entity_id
+        tests:
+          - not_null
+      - name: movement_date
+        tests:
+          - not_null
+      - name: movement_type
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["inbound", "outbound", "adjustment"]
+
+  - name: stg_system_activity
+    description: "Cleaned service telemetry events."
+    columns:
+      - name: event_id
+        tests:
+          - not_null
+          - unique
+      - name: entity_id
+        tests:
+          - not_null
+      - name: event_date
+        tests:
+          - not_null
+      - name: request_count
+        tests:
+          - not_null
+      - name: latency_ms
+        tests:
+          - not_null

@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: metricforge-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-metricforge_src}
+      POSTGRES_USER: ${POSTGRES_USER:-metricforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-metricforge_dev}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-metricforge} -d ${POSTGRES_DB:-metricforge_src}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  metricforge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: metricforge-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      METRICFORGE_SOURCE_MODE: ${METRICFORGE_SOURCE_MODE:-postgres}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-metricforge_src}
+      POSTGRES_USER: ${POSTGRES_USER:-metricforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-metricforge_dev}
+      METRICFORGE_DUCKDB_PATH: data/metricforge.duckdb
+      DBT_PROFILES_DIR: dbt_project
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./data:/app/data
+    command: >
+      sh -c "python scripts/seed_data.py --source postgres &&
+             python pipeline/extract_load.py --source postgres &&
+             dbt run --project-dir dbt_project --profiles-dir dbt_project &&
+             dbt test --project-dir dbt_project --profiles-dir dbt_project &&
+             python analytics/anomaly_detector.py &&
+             streamlit run dashboard/app.py --server.port=8501 --server.address=0.0.0.0"
+
+volumes:
+  postgres_data:
