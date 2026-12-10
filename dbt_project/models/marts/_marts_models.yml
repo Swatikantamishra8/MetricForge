@@ -15,12 +15,14 @@ models:
         tests:
           - not_null
           - accepted_values:
-              values: ["ecommerce", "erp", "mobile"]
+              arguments:
+                values: ["ecommerce", "erp", "mobile"]
       - name: region
         tests:
           - not_null
           - accepted_values:
-              values: ["NA", "EMEA", "APAC", "LATAM"]
+              arguments:
+                values: ["NA", "EMEA", "APAC", "LATAM"]
 
   - name: fct_daily_metrics
     description: "Daily Star Schema fact table unifying revenue, order, inventory, and telemetry KPIs."
@@ -36,8 +38,9 @@ models:
         tests:
           - not_null
           - relationships:
-              to: ref('dim_entities')
-              field: entity_id
+              arguments:
+                to: ref('dim_entities')
+                field: entity_id
       - name: total_orders
         tests:
           - not_null

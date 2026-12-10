@@ -18,7 +18,8 @@ models:
         tests:
           - not_null
           - accepted_values:
-              values: ["completed", "pending", "cancelled", "refunded"]
+              arguments:
+                values: ["completed", "pending", "cancelled", "refunded"]
       - name: total_amount
         tests:
           - not_null
@@ -40,7 +41,8 @@ models:
         tests:
           - not_null
           - accepted_values:
-              values: ["inbound", "outbound", "adjustment"]
+              arguments:
+                values: ["inbound", "outbound", "adjustment"]
 
   - name: stg_system_activity
     description: "Cleaned service telemetry events."
