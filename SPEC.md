@@ -9,8 +9,8 @@ This document defines the data architecture, incremental ELT contract, dbt Star 
 MetricForge follows a three-layer Medallion-inspired analytical layout inside a single DuckDB database (`data/metricforge.duckdb`):
 
 1. **Raw Layer (`raw` schema)**
-   - Populated by `pipeline/extract_load.py`.
-   - Preserves source operational records from either **PostgreSQL** (`METRICFORGE_SOURCE_MODE=postgres`) or **local Parquet/CSV staging files** (`METRICFORGE_SOURCE_MODE=local`).
+   - Populated by `pipeline/extract_load.py` using pluggable connectors in `pipeline/connectors/` (`local`, `postgres`, `mysql`, `rest_api`).
+   - Supports `--dry-run` (schema validation & pending counts with zero DuckDB writes), `--json-summary`, and `--tenant <org_id>` isolated storage (`data/tenants/<org_id>/metricforge.duckdb`).
    - Tracks incremental extraction state in `raw._etl_watermarks` (`table_name`, `last_watermark`, `rows_loaded`, `updated_at`) so re-runs only ingest records newer than the stored watermark.
 2. **Staging Layer (`staging` schema via dbt views)**
    - `stg_orders`: Standardized types, normalized statuses (`completed`, `pending`, `cancelled`, `refunded`), and validated positive/non-null financial fields.
@@ -105,4 +105,16 @@ Anomaly detection operates on the time series in `marts.fct_daily_metrics` for c
    - `is_anomaly = abs(z_score) >= threshold` (default threshold: `2.0`).
    - `direction`: `'spike'` when $z_t > 0$, `'drop'` when $z_t < 0$, else `'normal'`.
    - `severity`: `'critical'` when $|z_t| \ge 3.0$, `'warning'` when $2.0 \le |z_t| < 3.0$, else `'normal'`.
-5. **Output**: Persisted to `marts.mart_anomalies` in DuckDB so Streamlit and downstream alerting hooks can query it directly.
+5. **Output**: Persisted to `marts.mart_anomalies` in DuckDB so Streamlit and downstream alerting hooks (`analytics/alerts.py`) can query it directly.
+6. **Alternative Scoring & Seasonality (`--method`, `--day-of-week-seasonal`)**:
+   - `zscore`: rolling mean and sample standard deviation (`ddof=1`).
+   - `mad`: rolling median and scaled Median Absolute Deviation ($1.4826 \times \text{median}(|x - \tilde{x}|)$).
+   - `ewma`: exponentially weighted moving average and standard deviation.
+   - `--day-of-week-seasonal`: computes baselines grouped by `(entity_id, day_of_week)` so predictable weekend dips do not trigger false positives.
+
+---
+
+## 5. Singular dbt Data Quality Bounds (`dbt_project/tests/`)
+
+- `assert_non_negative_orders_and_revenue.sql`: Verifies `total_orders >= 0`, `gross_revenue >= 0`, and `completed_orders <= total_orders`.
+- `assert_telemetry_and_order_bounds.sql`: Verifies `avg_latency_ms >= 0`, `error_rate_pct BETWEEN 0 AND 100`, and `completed_orders <= total_orders`.

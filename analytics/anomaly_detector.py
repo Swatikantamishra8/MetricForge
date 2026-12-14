@@ -1,7 +1,8 @@
 """Rolling statistical anomaly detection for MetricForge.
 
-Computes causal 7-day rolling averages, standard deviations, and Z-scores
-on `marts.fct_daily_metrics` and persists flagged anomalies into `marts.mart_anomalies`.
+Computes causal rolling baselines and anomaly scores (`zscore`, `mad`, or `ewma`,
+with optional day-of-week seasonal grouping) on `marts.fct_daily_metrics` and
+persists flagged anomalies into `marts.mart_anomalies`.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 import duckdb
 import numpy as np
@@ -28,6 +30,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("metricforge.anomaly")
 
+DetectionMethod = Literal["zscore", "mad", "ewma"]
+
 DEFAULT_MONITORED_METRICS: tuple[str, ...] = (
     "gross_revenue",
     "total_orders",
@@ -37,14 +41,63 @@ DEFAULT_MONITORED_METRICS: tuple[str, ...] = (
 )
 
 
+def _rolling_mad(series: pd.Series, window_days: int, min_periods: int) -> pd.Series:
+    """Compute scaled rolling Median Absolute Deviation (1.4826 * median(|x - med|))."""
+
+    def _mad_fn(values: np.ndarray) -> float:
+        med = np.median(values)
+        return float(1.4826 * np.median(np.abs(values - med)))
+
+    return series.rolling(window=window_days, min_periods=min_periods).apply(_mad_fn, raw=True)
+
+
+def _compute_baseline_and_spread(
+    series: pd.Series,
+    group_keys: list[pd.Series],
+    method: DetectionMethod,
+    window_days: int,
+    min_periods: int,
+) -> tuple[pd.Series, pd.Series]:
+    """Compute causal baseline center and spread per entity (or entity + weekday)."""
+    shifted = series.groupby(group_keys, sort=False).shift(1)
+
+    if method == "zscore":
+        center = shifted.groupby(group_keys, sort=False).transform(
+            lambda s: s.rolling(window=window_days, min_periods=min_periods).mean()
+        )
+        spread = shifted.groupby(group_keys, sort=False).transform(
+            lambda s: s.rolling(window=window_days, min_periods=min_periods).std(ddof=1)
+        )
+    elif method == "mad":
+        center = shifted.groupby(group_keys, sort=False).transform(
+            lambda s: s.rolling(window=window_days, min_periods=min_periods).median()
+        )
+        spread = shifted.groupby(group_keys, sort=False).transform(
+            lambda s: _rolling_mad(s, window_days=window_days, min_periods=min_periods)
+        )
+    elif method == "ewma":
+        center = shifted.groupby(group_keys, sort=False).transform(
+            lambda s: s.ewm(span=window_days, min_periods=min_periods).mean()
+        )
+        spread = shifted.groupby(group_keys, sort=False).transform(
+            lambda s: s.ewm(span=window_days, min_periods=min_periods).std()
+        )
+    else:
+        raise ValueError(f"Unsupported anomaly detection method: {method!r}")
+
+    return center, spread
+
+
 def compute_rolling_anomalies(
     metrics_df: pd.DataFrame,
     monitored_metrics: tuple[str, ...] | list[str] = DEFAULT_MONITORED_METRICS,
     window_days: int = 7,
     z_threshold: float = 2.0,
     min_periods: int = 3,
+    method: DetectionMethod = "zscore",
+    day_of_week_seasonal: bool = False,
 ) -> pd.DataFrame:
-    """Compute causal rolling baselines and Z-score anomalies per entity and metric."""
+    """Compute causal rolling baselines and anomaly scores per entity and metric."""
     output_columns = [
         "anomaly_id",
         "metric_date",
@@ -57,6 +110,8 @@ def compute_rolling_anomalies(
         "direction",
         "severity",
         "is_anomaly",
+        "method",
+        "day_of_week_seasonal",
         "detected_at",
     ]
     if metrics_df.empty:
@@ -65,6 +120,7 @@ def compute_rolling_anomalies(
     df = metrics_df.copy()
     df["metric_date"] = pd.to_datetime(df["metric_date"]).dt.date
     df = df.sort_values(["entity_id", "metric_date"]).reset_index(drop=True)
+    weekday_series = pd.to_datetime(df["metric_date"]).dt.weekday
 
     detected_at = datetime.now(timezone.utc)
     frames: list[pd.DataFrame] = []
@@ -79,25 +135,28 @@ def compute_rolling_anomalies(
         )
         series_df["metric_value"] = pd.to_numeric(series_df["metric_value"], errors="coerce")
 
-        grouped = series_df.groupby("entity_id", sort=False)["metric_value"]
-        # Causal window: shift(1) excludes current day so a spike does not inflate its own baseline
-        shifted = grouped.shift(1)
-        rolling_mean = shifted.groupby(series_df["entity_id"]).transform(
-            lambda s: s.rolling(window=window_days, min_periods=min_periods).mean()
+        group_keys = (
+            [series_df["entity_id"], weekday_series]
+            if day_of_week_seasonal
+            else [series_df["entity_id"]]
         )
-        rolling_std = shifted.groupby(series_df["entity_id"]).transform(
-            lambda s: s.rolling(window=window_days, min_periods=min_periods).std(ddof=1)
+        center, spread = _compute_baseline_and_spread(
+            series_df["metric_value"],
+            group_keys=group_keys,
+            method=method,
+            window_days=window_days,
+            min_periods=min_periods,
         )
 
-        valid_std = rolling_std.notna() & (rolling_std > 1e-9) & rolling_mean.notna()
+        valid_spread = spread.notna() & (spread > 1e-9) & center.notna()
         z_scores = np.where(
-            valid_std,
-            (series_df["metric_value"] - rolling_mean) / rolling_std,
+            valid_spread,
+            (series_df["metric_value"] - center) / spread,
             0.0,
         )
         z_scores = np.round(z_scores, 4)
 
-        is_anomaly = valid_std.to_numpy() & (np.abs(z_scores) >= z_threshold)
+        is_anomaly = valid_spread.to_numpy() & (np.abs(z_scores) >= z_threshold)
         direction = np.where(
             ~is_anomaly,
             "normal",
@@ -110,12 +169,14 @@ def compute_rolling_anomalies(
         )
 
         series_df["metric_name"] = metric_name
-        series_df["rolling_mean_7d"] = np.round(rolling_mean, 4)
-        series_df["rolling_std_7d"] = np.round(rolling_std, 4)
+        series_df["rolling_mean_7d"] = np.round(center, 4)
+        series_df["rolling_std_7d"] = np.round(spread, 4)
         series_df["z_score"] = z_scores
         series_df["direction"] = direction
         series_df["severity"] = severity
         series_df["is_anomaly"] = is_anomaly
+        series_df["method"] = method
+        series_df["day_of_week_seasonal"] = day_of_week_seasonal
         series_df["detected_at"] = detected_at
         series_df["anomaly_id"] = (
             series_df["metric_date"].astype(str)
@@ -139,25 +200,32 @@ def detect_and_persist_anomalies(
     window_days: int | None = None,
     z_threshold: float | None = None,
     metrics: list[str] | None = None,
+    method: DetectionMethod | None = None,
+    day_of_week_seasonal: bool = False,
+    tenant: str | None = None,
 ) -> pd.DataFrame:
     """Read `marts.fct_daily_metrics`, score anomalies, and write `marts.mart_anomalies`."""
     cfg = settings or get_settings()
+    duckdb_path = cfg.resolve_duckdb_path(tenant)
     win = window_days if window_days is not None else cfg.anomaly_window_days
     thresh = z_threshold if z_threshold is not None else cfg.anomaly_z_threshold
+    active_method: DetectionMethod = method or cfg.anomaly_method
     monitored = tuple(metrics) if metrics else DEFAULT_MONITORED_METRICS
 
-    if not cfg.duckdb_path.exists():
+    if not duckdb_path.exists():
         raise FileNotFoundError(
-            f"DuckDB database not found at {cfg.duckdb_path}. Run ELT and dbt models first."
+            f"DuckDB database not found at {duckdb_path}. Run ELT and dbt models first."
         )
 
-    with duckdb.connect(str(cfg.duckdb_path)) as conn:
+    with duckdb.connect(str(duckdb_path)) as conn:
         fct_df = conn.execute("SELECT * FROM marts.fct_daily_metrics;").fetchdf()
         anomalies_df = compute_rolling_anomalies(
             fct_df,
             monitored_metrics=monitored,
             window_days=win,
             z_threshold=thresh,
+            method=active_method,
+            day_of_week_seasonal=day_of_week_seasonal,
         )
 
         conn.execute("CREATE SCHEMA IF NOT EXISTS marts;")
@@ -178,9 +246,11 @@ def detect_and_persist_anomalies(
     critical_count = int((flagged["severity"] == "critical").sum())
     warning_count = int((flagged["severity"] == "warning").sum())
     logger.info(
-        "Evaluated %d metric-day series points (window=%dd, z>=%.2f). "
+        "Evaluated %d metric-day series points (method=%s, seasonal=%s, window=%dd, z>=%.2f). "
         "Flagged %d anomalies (%d critical, %d warning).",
         len(anomalies_df),
+        active_method,
+        day_of_week_seasonal,
         win,
         thresh,
         len(flagged),
@@ -192,7 +262,7 @@ def detect_and_persist_anomalies(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run MetricForge rolling Z-score anomaly detection."
+        description="Run MetricForge rolling statistical anomaly detection."
     )
     parser.add_argument(
         "--window-days",
@@ -204,7 +274,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--z-threshold",
         type=float,
         default=None,
-        help="Absolute Z-score threshold to flag anomalies (default: 2.0).",
+        help="Absolute score threshold to flag anomalies (default: 2.0).",
+    )
+    parser.add_argument(
+        "--method",
+        choices=["zscore", "mad", "ewma"],
+        default=None,
+        help="Statistical scoring method (default: zscore).",
+    )
+    parser.add_argument(
+        "--day-of-week-seasonal",
+        action="store_true",
+        help="Group rolling baselines by day-of-week to prevent weekend false positives.",
+    )
+    parser.add_argument(
+        "--tenant",
+        default=None,
+        help="Optional tenant workspace identifier.",
     )
     return parser.parse_args(argv)
 
@@ -214,4 +300,7 @@ if __name__ == "__main__":
     detect_and_persist_anomalies(
         window_days=args.window_days,
         z_threshold=args.z_threshold,
+        method=args.method,
+        day_of_week_seasonal=args.day_of_week_seasonal,
+        tenant=args.tenant,
     )

@@ -25,26 +25,29 @@ MetricForge gives you a **single-node, reproducible modern data stack** powered 
 ```mermaid
 flowchart LR
     subgraph Sources["Operational Sources"]
-        PG["PostgreSQL (ERP / Ops DB)"]
+        PG["PostgreSQL / MySQL"]
+        API["REST APIs (Paginated)"]
         STG["Local Staging (Parquet / CSV)"]
     end
 
     subgraph ELT["Incremental ELT (Python)"]
-        EX["pipeline/extract_load.py\nSchema Validation + Watermark"]
+        EX["pipeline/extract_load.py\nConnectors + Schema Validation + Dry-Run"]
     end
 
     subgraph Warehouse["DuckDB Analytical Store (data/metricforge.duckdb)"]
         RAW["raw schema\norders, inventory_movements, system_activity"]
         DBT_STG["staging schema (dbt)\nstg_orders, stg_inventory_movements, stg_system_activity"]
         MARTS["marts schema (dbt Star Schema)\ndim_entities, fct_daily_metrics"]
-        ANOM["marts.mart_anomalies\n7-Day Rolling Z-Score"]
+        ANOM["marts.mart_anomalies\nZ-Score / MAD / EWMA + Seasonal"]
     end
 
-    subgraph Serving["Serving & Alerting"]
-        UI["Streamlit Dashboard\nKPIs, Trends, Anomaly Table, CSV Export"]
+    subgraph Serving["Serving, Reports & Alerting"]
+        UI["Streamlit Dashboard\nKPIs, Themes, Presets, CSV & PDF Export"]
+        AL["analytics/alerts.py\nSlack & Telegram Webhooks"]
     end
 
     PG --> EX
+    API --> EX
     STG --> EX
     EX --> RAW
     RAW --> DBT_STG
@@ -52,6 +55,7 @@ flowchart LR
     MARTS --> ANOM
     MARTS --> UI
     ANOM --> UI
+    ANOM --> AL
 ```
 
 ---
@@ -113,7 +117,15 @@ When you launch `streamlit run dashboard/app.py`, MetricForge serves an interact
 - **Executive KPI Cards**: Total Revenue, Order Volume, Average Order Value, Net Inventory Delta, System Error Rate, and Active Anomaly Count with period-over-period deltas.
 - **Interactive Time-Series Charts**: Daily revenue, order volume, inventory turnover, and system latency/error trends overlaid with **7-day rolling baselines** and **flagged anomaly markers** (spikes & drops).
 - **Entity Breakdown (`dim_entities`)**: Filter metrics across regions, product categories, warehouses, or services.
-- **Anomaly Triage Table & CSV Export**: Inspect Z-scores, expected baselines, severity (`warning` / `critical`), and download filtered metrics or anomaly logs as CSV.
+- **Anomaly Triage Table, PDF & CSV Export**: Inspect Z-scores/MAD/EWMA scores, expected baselines, severity (`warning` / `critical`), download filtered metrics or anomaly logs as CSV, or export a multi-section **Executive PDF Report** (`analytics/report_generator.py`).
+
+### Additional Capabilities
+
+- **Connectors (`pipeline/connectors/`)**: `local`, `postgres`, `mysql` (via PyMySQL), and `rest_api` (cursor/offset pagination with `429`/`5xx` exponential backoff).
+- **Dry-Run & JSON Observability**: `python pipeline/extract_load.py --dry-run --json-summary`.
+- **Slack & Telegram Alerts**: `python analytics/alerts.py --channel slack|telegram`.
+- **Multi-Tenant Workspaces & Backups**: Pass `--tenant <org_id>` across CLI/dashboard and snapshot via `python pipeline/backup.py backup`.
+- **Orchestration**: See [docs/orchestration.md](docs/orchestration.md) for Apache Airflow and Prefect templates.
 
 > *Screenshot / GIF placeholder:* Add a screenshot at `docs/assets/dashboard_preview.png` after launching locally (`![MetricForge Dashboard](docs/assets/dashboard_preview.png)`).
 

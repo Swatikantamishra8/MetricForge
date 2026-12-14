@@ -127,3 +127,17 @@ def test_schema_validation_rejects_invalid_numeric_value() -> None:
     )
     with pytest.raises(SchemaValidationError, match="failed numeric validation"):
         validate_dataframe(TABLE_CONTRACTS["orders"], df)
+
+
+def test_dry_run_performs_zero_duckdb_writes(temp_settings: MetricForgeSettings) -> None:
+    """Verify `--dry-run` validates source data without creating or modifying DuckDB."""
+    datasets = generate_operational_datasets(days=5, random_seed=19, end_date=date(2026, 3, 12))
+    save_to_local_staging(datasets, temp_settings.staging_dir)
+
+    assert not temp_settings.duckdb_path.exists()
+    dry_results = run_extract_load(source="local", settings=temp_settings, dry_run=True)
+
+    assert not temp_settings.duckdb_path.exists()
+    assert dry_results["orders"].dry_run is True
+    assert dry_results["orders"].rows_extracted == len(datasets["orders"])
+    assert dry_results["orders"].rows_loaded == 0

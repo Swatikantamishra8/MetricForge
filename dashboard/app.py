@@ -1,13 +1,14 @@
 """MetricForge Executive Analytics & Anomaly Dashboard.
 
-Queries DuckDB (`data/metricforge.duckdb`) directly in read-only mode to render
-executive KPIs, time-series trends with 7-day rolling baselines, anomaly alerts,
-entity breakdowns, and CSV exports.
+Queries DuckDB (`data/metricforge.duckdb` or tenant workspace) directly in
+read-only mode to render executive KPIs, time-series trends with 7-day rolling
+baselines, anomaly alerts, theme/date presets, CSV exports, and PDF reports.
 """
 
 from __future__ import annotations
 
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
@@ -19,7 +20,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from analytics.report_generator import build_executive_pdf_bytes  # noqa: E402
 from pipeline.config import get_settings  # noqa: E402
+
+DATE_PRESETS = ("Last 7D", "Last 30D", "Last 90D", "All Time", "Custom")
+THEME_OPTIONS = ("Auto", "Light", "Dark")
 
 st.set_page_config(
     page_title="MetricForge | Executive Operations & Anomaly Hub",
@@ -27,6 +32,60 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+def resolve_date_preset(
+    min_date: date,
+    max_date: date,
+    preset: str,
+) -> tuple[date, date]:
+    """Compute inclusive (start_date, end_date) bounds for a sidebar date preset."""
+    if preset == "Last 7D":
+        return max(min_date, max_date - timedelta(days=6)), max_date
+    if preset == "Last 30D":
+        return max(min_date, max_date - timedelta(days=29)), max_date
+    if preset == "Last 90D":
+        return max(min_date, max_date - timedelta(days=89)), max_date
+    return min_date, max_date
+
+
+def filter_dashboard_frames(
+    metrics_df: pd.DataFrame,
+    anomalies_df: pd.DataFrame,
+    start_date: date,
+    end_date: date,
+    regions: list[str],
+    entity_names: list[str],
+    severities: list[str],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Filter metrics, anomaly series, and active anomaly alerts safely."""
+    if metrics_df.empty:
+        empty_anom = anomalies_df.iloc[0:0].copy() if not anomalies_df.empty else anomalies_df
+        return metrics_df.copy(), empty_anom, empty_anom
+
+    filtered_metrics = metrics_df[
+        (metrics_df["metric_date"] >= start_date)
+        & (metrics_df["metric_date"] <= end_date)
+        & (metrics_df["region"].isin(regions))
+        & (metrics_df["entity_name"].isin(entity_names))
+    ].copy()
+
+    if anomalies_df.empty:
+        empty_anom = anomalies_df.copy()
+        return filtered_metrics, empty_anom, empty_anom
+
+    filtered_anomalies = anomalies_df[
+        (anomalies_df["metric_date"] >= start_date)
+        & (anomalies_df["metric_date"] <= end_date)
+        & (anomalies_df["region"].isin(regions))
+        & (anomalies_df["entity_name"].isin(entity_names))
+    ].copy()
+
+    active_anomalies = filtered_anomalies[
+        filtered_anomalies["is_anomaly"] & filtered_anomalies["severity"].isin(severities)
+    ].copy()
+
+    return filtered_metrics, filtered_anomalies, active_anomalies
 
 
 @st.cache_data(ttl=60)
@@ -64,8 +123,10 @@ def load_warehouse_data(duckdb_path_str: str) -> tuple[pd.DataFrame, pd.DataFram
     return entities_df, metrics_df, anomalies_df
 
 
-def _compute_recent_delta(
-    df: pd.DataFrame, col: str, agg: str = "sum"
+def compute_recent_delta(
+    df: pd.DataFrame,
+    col: str,
+    agg: str = "sum",
 ) -> tuple[float, float | None]:
     """Compute aggregate value and last-7-days vs prior-7-days percentage delta."""
     if df.empty:
@@ -84,14 +145,62 @@ def _compute_recent_delta(
     return total_val, delta_pct
 
 
+def _apply_theme_styles(theme: str) -> str:
+    """Inject light/dark KPI card styles and return the corresponding Plotly template."""
+    if theme == "Dark":
+        st.markdown(
+            """
+            <style>
+            [data-testid="stMetric"] {
+                background-color: #111827;
+                border: 1px solid #374151;
+                border-radius: 10px;
+                padding: 12px 16px;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        return "plotly_dark"
+    if theme == "Light":
+        st.markdown(
+            """
+            <style>
+            [data-testid="stMetric"] {
+                background-color: #f8fafc;
+                border: 1px solid #e2e8f0;
+                border-radius: 10px;
+                padding: 12px 16px;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        return "plotly_white"
+    return "plotly"
+
+
 def main() -> None:
     cfg = get_settings()
-    st.title("📊 MetricForge — Operational Analytics & Anomaly Hub")
-    st.caption("Self-hosted ELT & BI powered by DuckDB, dbt-core, and Z-score anomaly detection.")
+    st.sidebar.header("Workspace & Theme")
+    tenant_input = st.sidebar.text_input(
+        "Tenant Workspace (optional)",
+        value=cfg.tenant_id or "",
+        placeholder="default",
+    ).strip()
+    active_duckdb_path = cfg.resolve_duckdb_path(tenant_input or None)
 
-    if not cfg.duckdb_path.exists():
+    theme_choice = st.sidebar.selectbox("Theme", options=THEME_OPTIONS, index=0)
+    plotly_template = _apply_theme_styles(theme_choice)
+
+    st.title("📊 MetricForge — Operational Analytics & Anomaly Hub")
+    st.caption(
+        "Self-hosted ELT & BI powered by DuckDB, dbt-core, and statistical anomaly detection."
+    )
+
+    if not active_duckdb_path.exists():
         st.error(
-            f"DuckDB warehouse not found at `{cfg.duckdb_path}`. "
+            f"DuckDB warehouse not found at `{active_duckdb_path}`. "
             "Run the pipeline first to generate and transform data:"
         )
         st.code(
@@ -104,7 +213,7 @@ def main() -> None:
         return
 
     try:
-        entities_df, metrics_df, anomalies_df = load_warehouse_data(str(cfg.duckdb_path))
+        entities_df, metrics_df, anomalies_df = load_warehouse_data(str(active_duckdb_path))
     except Exception as exc:
         st.error(f"Failed to query DuckDB marts: {exc}")
         return
@@ -113,20 +222,25 @@ def main() -> None:
         st.warning("No rows available in `marts.fct_daily_metrics`.")
         return
 
-    # --- Sidebar Filters ---
+    # --- Sidebar Filters & Date Presets ---
     st.sidebar.header("Filters & Controls")
     min_date = metrics_df["metric_date"].min()
     max_date = metrics_df["metric_date"].max()
-    date_range = st.sidebar.date_input(
-        "Date Range",
-        value=(min_date, max_date),
-        min_value=min_date,
-        max_value=max_date,
-    )
-    if isinstance(date_range, tuple) and len(date_range) == 2:
-        start_date, end_date = date_range
+
+    preset = st.sidebar.radio("Quick Date Range", options=DATE_PRESETS, index=3, horizontal=True)
+    if preset == "Custom":
+        date_range = st.sidebar.date_input(
+            "Custom Date Range",
+            value=(min_date, max_date),
+            min_value=min_date,
+            max_value=max_date,
+        )
+        if isinstance(date_range, tuple) and len(date_range) == 2:
+            start_date, end_date = date_range
+        else:
+            start_date, end_date = min_date, max_date
     else:
-        start_date, end_date = min_date, max_date
+        start_date, end_date = resolve_date_preset(min_date, max_date, preset)
 
     all_regions = sorted(entities_df["region"].dropna().unique().tolist())
     selected_regions = st.sidebar.multiselect("Regions", options=all_regions, default=all_regions)
@@ -140,7 +254,7 @@ def main() -> None:
     )
 
     monitored_metric = st.sidebar.selectbox(
-        "Deep-Dive Metric (with 7D Baseline)",
+        "Deep-Dive Metric (with Rolling Baseline)",
         options=[
             "gross_revenue",
             "total_orders",
@@ -161,31 +275,21 @@ def main() -> None:
         load_warehouse_data.clear()
         st.rerun()
 
-    # Apply filters
-    filtered_metrics = metrics_df[
-        (metrics_df["metric_date"] >= start_date)
-        & (metrics_df["metric_date"] <= end_date)
-        & (metrics_df["region"].isin(selected_regions))
-        & (metrics_df["entity_name"].isin(selected_entity_names))
-    ].copy()
-
-    filtered_anomalies = anomalies_df[
-        (anomalies_df["metric_date"] >= start_date)
-        & (anomalies_df["metric_date"] <= end_date)
-        & (anomalies_df["region"].isin(selected_regions))
-        & (anomalies_df["entity_name"].isin(selected_entity_names))
-    ].copy()
-
-    active_anomalies = filtered_anomalies[
-        filtered_anomalies["is_anomaly"] & filtered_anomalies["severity"].isin(severity_filter)
-    ].copy()
+    filtered_metrics, filtered_anomalies, active_anomalies = filter_dashboard_frames(
+        metrics_df=metrics_df,
+        anomalies_df=anomalies_df,
+        start_date=start_date,
+        end_date=end_date,
+        regions=selected_regions,
+        entity_names=selected_entity_names,
+        severities=severity_filter,
+    )
 
     # --- Executive KPI Cards ---
-    rev_total, rev_delta = _compute_recent_delta(filtered_metrics, "gross_revenue", "sum")
-    ord_total, ord_delta = _compute_recent_delta(filtered_metrics, "total_orders", "sum")
-    inv_total, inv_delta = _compute_recent_delta(filtered_metrics, "net_inventory_delta", "sum")
-    err_avg, err_delta = _compute_recent_delta(filtered_metrics, "error_rate_pct", "mean")
-    lat_avg, lat_delta = _compute_recent_delta(filtered_metrics, "avg_latency_ms", "mean")
+    rev_total, rev_delta = compute_recent_delta(filtered_metrics, "gross_revenue", "sum")
+    ord_total, ord_delta = compute_recent_delta(filtered_metrics, "total_orders", "sum")
+    inv_total, inv_delta = compute_recent_delta(filtered_metrics, "net_inventory_delta", "sum")
+    err_avg, err_delta = compute_recent_delta(filtered_metrics, "error_rate_pct", "mean")
 
     col1, col2, col3, col4, col5 = st.columns(5)
     col1.metric(
@@ -209,11 +313,23 @@ def main() -> None:
         f"{err_delta:+.1f}% vs prior 7d" if err_delta is not None else None,
         delta_color="inverse",
     )
+    crit_total = (
+        int((active_anomalies["severity"] == "critical").sum()) if not active_anomalies.empty else 0
+    )
     col5.metric(
         "Flagged Anomalies",
         f"{len(active_anomalies)}",
-        f"{int((active_anomalies['severity'] == 'critical').sum())} critical",
+        f"{crit_total} critical",
         delta_color="inverse",
+    )
+
+    # --- Executive PDF Report Download ---
+    pdf_bytes = build_executive_pdf_bytes(filtered_metrics, filtered_anomalies)
+    st.sidebar.download_button(
+        label="📄 Export Executive Report (PDF)",
+        data=pdf_bytes,
+        file_name="metricforge_executive_report.pdf",
+        mime="application/pdf",
     )
 
     st.divider()
@@ -223,45 +339,51 @@ def main() -> None:
 
     with chart_left:
         st.subheader("Daily Gross Revenue & Order Volume")
-        daily_agg = (
-            filtered_metrics.groupby("metric_date", as_index=False)
-            .agg(gross_revenue=("gross_revenue", "sum"), total_orders=("total_orders", "sum"))
-            .sort_values("metric_date")
-        )
-        fig_rev = go.Figure()
-        fig_rev.add_trace(
-            go.Scatter(
-                x=daily_agg["metric_date"],
-                y=daily_agg["gross_revenue"],
-                mode="lines+markers",
-                name="Gross Revenue ($)",
-                line=dict(color="#1f77b4", width=2.5),
+        if not filtered_metrics.empty:
+            daily_agg = (
+                filtered_metrics.groupby("metric_date", as_index=False)
+                .agg(gross_revenue=("gross_revenue", "sum"), total_orders=("total_orders", "sum"))
+                .sort_values("metric_date")
             )
-        )
-        fig_rev.add_trace(
-            go.Bar(
-                x=daily_agg["metric_date"],
-                y=daily_agg["total_orders"],
-                name="Total Orders",
-                yaxis="y2",
-                opacity=0.25,
-                marker_color="#2ca02c",
+            fig_rev = go.Figure()
+            fig_rev.add_trace(
+                go.Scatter(
+                    x=daily_agg["metric_date"],
+                    y=daily_agg["gross_revenue"],
+                    mode="lines+markers",
+                    name="Gross Revenue ($)",
+                    line=dict(color="#1f77b4", width=2.5),
+                )
             )
-        )
-        fig_rev.update_layout(
-            height=380,
-            margin=dict(l=10, r=10, t=20, b=10),
-            yaxis=dict(title="Revenue ($)"),
-            yaxis2=dict(title="Orders", overlaying="y", side="right"),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-        )
-        st.plotly_chart(fig_rev, use_container_width=True)
+            fig_rev.add_trace(
+                go.Bar(
+                    x=daily_agg["metric_date"],
+                    y=daily_agg["total_orders"],
+                    name="Total Orders",
+                    yaxis="y2",
+                    opacity=0.25,
+                    marker_color="#2ca02c",
+                )
+            )
+            fig_rev.update_layout(
+                template=plotly_template,
+                height=380,
+                margin=dict(l=10, r=10, t=20, b=10),
+                yaxis=dict(title="Revenue ($)"),
+                yaxis2=dict(title="Orders", overlaying="y", side="right"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+            )
+            st.plotly_chart(fig_rev, use_container_width=True)
+        else:
+            st.info("No metric rows match the selected filters.")
 
     with chart_right:
-        st.subheader(f"Anomaly Deep-Dive: `{monitored_metric}` vs 7-Day Baseline")
-        metric_series = filtered_anomalies[
-            filtered_anomalies["metric_name"] == monitored_metric
-        ].copy()
+        st.subheader(f"Anomaly Deep-Dive: `{monitored_metric}` vs Rolling Baseline")
+        metric_series = (
+            filtered_anomalies[filtered_anomalies["metric_name"] == monitored_metric].copy()
+            if not filtered_anomalies.empty
+            else pd.DataFrame()
+        )
         if not metric_series.empty:
             daily_anom_agg = (
                 metric_series.groupby("metric_date", as_index=False)
@@ -299,7 +421,7 @@ def main() -> None:
                     x=daily_anom_agg["metric_date"],
                     y=daily_anom_agg["rolling_mean_7d"],
                     mode="lines",
-                    name="7D Rolling Baseline",
+                    name="Rolling Baseline",
                     line=dict(color="#94a3b8", width=2, dash="dash"),
                 )
             )
@@ -314,6 +436,7 @@ def main() -> None:
                     )
                 )
             fig_anom.update_layout(
+                template=plotly_template,
                 height=380,
                 margin=dict(l=10, r=10, t=20, b=10),
                 yaxis=dict(title=monitored_metric),
@@ -331,7 +454,7 @@ def main() -> None:
     with tab_anomalies:
         st.markdown(
             "Detected operational spikes and drops "
-            "(`|Z-score| >= 2.0` vs prior 7-day rolling baseline)."
+            "(`|score| >= threshold` vs causal rolling baseline)."
         )
         display_cols = [
             "metric_date",
@@ -346,32 +469,42 @@ def main() -> None:
             "direction",
             "severity",
         ]
-        st.dataframe(active_anomalies[display_cols], use_container_width=True, hide_index=True)
+        if not active_anomalies.empty:
+            st.dataframe(active_anomalies[display_cols], use_container_width=True, hide_index=True)
+            csv_bytes = active_anomalies[display_cols].to_csv(index=False).encode("utf-8")
+        else:
+            st.info("No flagged anomalies match the selected filters.")
+            csv_bytes = b""
         st.download_button(
             label="⬇️ Export Flagged Anomalies (CSV)",
-            data=active_anomalies[display_cols].to_csv(index=False).encode("utf-8"),
+            data=csv_bytes,
             file_name="metricforge_anomalies.csv",
             mime="text/csv",
+            disabled=active_anomalies.empty,
         )
 
     with tab_entities:
-        entity_summary = (
-            filtered_metrics.groupby(
-                ["entity_id", "entity_name", "entity_type", "region", "segment"], as_index=False
+        if not filtered_metrics.empty:
+            entity_summary = (
+                filtered_metrics.groupby(
+                    ["entity_id", "entity_name", "entity_type", "region", "segment"],
+                    as_index=False,
+                )
+                .agg(
+                    gross_revenue=("gross_revenue", "sum"),
+                    total_orders=("total_orders", "sum"),
+                    completed_orders=("completed_orders", "sum"),
+                    net_inventory_delta=("net_inventory_delta", "sum"),
+                    avg_latency_ms=("avg_latency_ms", "mean"),
+                    error_rate_pct=("error_rate_pct", "mean"),
+                )
+                .sort_values("gross_revenue", ascending=False)
             )
-            .agg(
-                gross_revenue=("gross_revenue", "sum"),
-                total_orders=("total_orders", "sum"),
-                completed_orders=("completed_orders", "sum"),
-                net_inventory_delta=("net_inventory_delta", "sum"),
-                avg_latency_ms=("avg_latency_ms", "mean"),
-                error_rate_pct=("error_rate_pct", "mean"),
-            )
-            .sort_values("gross_revenue", ascending=False)
-        )
-        entity_summary["avg_latency_ms"] = entity_summary["avg_latency_ms"].round(2)
-        entity_summary["error_rate_pct"] = entity_summary["error_rate_pct"].round(3)
-        st.dataframe(entity_summary, use_container_width=True, hide_index=True)
+            entity_summary["avg_latency_ms"] = entity_summary["avg_latency_ms"].round(2)
+            entity_summary["error_rate_pct"] = entity_summary["error_rate_pct"].round(3)
+            st.dataframe(entity_summary, use_container_width=True, hide_index=True)
+        else:
+            st.info("No entity metrics match the selected filters.")
 
     with tab_raw:
         st.dataframe(
@@ -384,6 +517,7 @@ def main() -> None:
             data=filtered_metrics.to_csv(index=False).encode("utf-8"),
             file_name="metricforge_daily_metrics.csv",
             mime="text/csv",
+            disabled=filtered_metrics.empty,
         )
 
 

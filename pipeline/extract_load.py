@@ -1,16 +1,17 @@
 """Incremental ELT pipeline for extracting operational data into DuckDB.
 
-Supports extracting from local staging files (Parquet/CSV) or PostgreSQL,
-validating strict column/type contracts, and performing idempotent watermark-based
-upserts into the DuckDB `raw` schema.
+Supports extracting from local staging files (Parquet/CSV), PostgreSQL, MySQL,
+or paginated REST APIs via pluggable connectors, with strict schema validation,
+idempotent watermark-based upserts, `--dry-run`, `--json-summary`, and `--tenant`.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,26 +23,27 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from pipeline.config import MetricForgeSettings, get_settings  # noqa: E402
+from pipeline.connectors import (  # noqa: E402
+    SchemaValidationError,
+    TableContract,
+    get_connector,
+    validate_dataframe,
+)
+
+__all__ = [
+    "LoadResult",
+    "SchemaValidationError",
+    "TABLE_CONTRACTS",
+    "TableContract",
+    "run_extract_load",
+    "validate_dataframe",
+]
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger("metricforge.elt")
-
-
-class SchemaValidationError(ValueError):
-    """Raised when an extracted source batch violates its schema contract."""
-
-
-@dataclass(frozen=True)
-class TableContract:
-    """Schema and incremental loading contract for a raw operational table."""
-
-    name: str
-    primary_key: str
-    watermark_col: str
-    columns: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,7 @@ class LoadResult:
     rows_loaded: int
     previous_watermark: str | None
     new_watermark: str | None
+    dry_run: bool = False
 
 
 TABLE_CONTRACTS: dict[str, TableContract] = {
@@ -110,43 +113,6 @@ TABLE_CONTRACTS: dict[str, TableContract] = {
 }
 
 
-def validate_dataframe(contract: TableContract, df: pd.DataFrame) -> pd.DataFrame:
-    """Validate required columns, data types, and primary key integrity."""
-    missing = [col for col in contract.columns if col not in df.columns]
-    if missing:
-        raise SchemaValidationError(
-            f"Table '{contract.name}' is missing required columns: {missing}"
-        )
-
-    validated = df[list(contract.columns.keys())].copy()
-    if validated.empty:
-        return validated
-
-    if validated[contract.primary_key].isna().any():
-        raise SchemaValidationError(
-            f"Table '{contract.name}' contains NULL values in primary key '{contract.primary_key}'."
-        )
-
-    for col, logical_type in contract.columns.items():
-        try:
-            if logical_type == "string":
-                validated[col] = validated[col].astype(str)
-            elif logical_type == "numeric":
-                validated[col] = pd.to_numeric(validated[col], errors="raise")
-                if validated[col].isna().any():
-                    raise ValueError(f"Column '{col}' contains NaN values.")
-            elif logical_type == "datetime":
-                validated[col] = pd.to_datetime(validated[col], utc=True, errors="raise")
-            elif logical_type == "date":
-                validated[col] = pd.to_datetime(validated[col], errors="raise").dt.date
-        except Exception as exc:
-            raise SchemaValidationError(
-                f"Table '{contract.name}' failed {logical_type} validation on column '{col}': {exc}"
-            ) from exc
-
-    return validated
-
-
 def _ensure_metadata_tables(conn: duckdb.DuckDBPyConnection) -> None:
     """Ensure `raw` schema and `_etl_watermarks` metadata table exist."""
     conn.execute("CREATE SCHEMA IF NOT EXISTS raw;")
@@ -163,72 +129,28 @@ def _ensure_metadata_tables(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def _get_last_watermark(
-    conn: duckdb.DuckDBPyConnection,
+    conn: duckdb.DuckDBPyConnection | None,
     table_name: str,
 ) -> pd.Timestamp | None:
     """Fetch stored watermark timestamp for a table, or None if never loaded."""
+    if conn is None:
+        return None
+    exists = conn.execute(
+        """
+        SELECT COUNT(*) FROM information_schema.tables
+        WHERE table_schema = 'raw' AND table_name = '_etl_watermarks';
+        """
+    ).fetchone()[0]
+    if not exists:
+        return None
     row = conn.execute(
         "SELECT last_watermark FROM raw._etl_watermarks WHERE table_name = ?;",
         [table_name],
     ).fetchone()
     if row is None or row[0] is None:
         return None
-    return (
-        pd.Timestamp(row[0]).tz_localize("UTC")
-        if pd.Timestamp(row[0]).tzinfo is None
-        else pd.Timestamp(row[0]).tz_convert("UTC")
-    )
-
-
-def _extract_from_local(
-    contract: TableContract,
-    staging_dir: Path,
-    last_watermark: pd.Timestamp | None,
-) -> pd.DataFrame:
-    """Extract records from Parquet (preferred) or CSV in staging_dir."""
-    parquet_file = staging_dir / f"{contract.name}.parquet"
-    csv_file = staging_dir / f"{contract.name}.csv"
-
-    if parquet_file.exists():
-        df = pd.read_parquet(parquet_file)
-    elif csv_file.exists():
-        df = pd.read_csv(csv_file)
-    else:
-        raise FileNotFoundError(
-            f"No staging file found for '{contract.name}' in {staging_dir} "
-            f"(expected {parquet_file.name} or {csv_file.name})."
-        )
-
-    validated = validate_dataframe(contract, df)
-    if last_watermark is not None and not validated.empty:
-        validated = validated[validated[contract.watermark_col] > last_watermark].copy()
-    return validated
-
-
-def _extract_from_postgres(
-    contract: TableContract,
-    postgres_dsn: str,
-    last_watermark: pd.Timestamp | None,
-) -> pd.DataFrame:
-    """Extract records from PostgreSQL incrementally by watermark."""
-    from sqlalchemy import create_engine, text
-
-    engine = create_engine(postgres_dsn)
-    with engine.connect() as pg_conn:
-        if last_watermark is not None:
-            query = text(
-                f"SELECT * FROM {contract.name} "
-                f"WHERE {contract.watermark_col} > :last_wm "
-                f"ORDER BY {contract.watermark_col} ASC"
-            )
-            df = pd.read_sql_query(
-                query, con=pg_conn, params={"last_wm": last_watermark.to_pydatetime()}
-            )
-        else:
-            query = text(f"SELECT * FROM {contract.name}")
-            df = pd.read_sql_query(query, con=pg_conn)
-
-    return validate_dataframe(contract, df)
+    ts = pd.Timestamp(row[0])
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
 def _upsert_batch(
@@ -240,7 +162,6 @@ def _upsert_batch(
     if batch_df.empty:
         return 0
 
-    # Keep latest record per primary key within the incoming batch
     deduped = (
         batch_df.sort_values(contract.watermark_col)
         .drop_duplicates(subset=[contract.primary_key], keep="last")
@@ -264,66 +185,91 @@ def _upsert_batch(
     return len(deduped)
 
 
+def _compute_new_watermark(batch_df: pd.DataFrame, watermark_col: str) -> pd.Timestamp:
+    new_wm = pd.Timestamp(batch_df[watermark_col].max())
+    return new_wm.tz_localize("UTC") if new_wm.tzinfo is None else new_wm.tz_convert("UTC")
+
+
 def run_extract_load(
     source: str | None = None,
     settings: MetricForgeSettings | None = None,
     tables: list[str] | None = None,
+    dry_run: bool = False,
+    tenant: str | None = None,
 ) -> dict[str, LoadResult]:
     """Run incremental extraction and loading for configured operational tables."""
     cfg = settings or get_settings()
     target_source = source or cfg.source_mode
     target_tables = tables or list(TABLE_CONTRACTS.keys())
-
-    cfg.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    duckdb_path = cfg.resolve_duckdb_path(tenant)
+    connector = get_connector(target_source, cfg)
     results: dict[str, LoadResult] = {}
 
     logger.info(
-        "Starting incremental ELT (source=%s, duckdb=%s)",
+        "Starting incremental ELT (source=%s, duckdb=%s, dry_run=%s)",
         target_source,
-        cfg.duckdb_path,
+        duckdb_path,
+        dry_run,
     )
 
-    with duckdb.connect(str(cfg.duckdb_path)) as conn:
-        _ensure_metadata_tables(conn)
+    if dry_run:
+        conn = duckdb.connect(str(duckdb_path), read_only=True) if duckdb_path.exists() else None
+    else:
+        duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = duckdb.connect(str(duckdb_path))
+
+    try:
+        if not dry_run and conn is not None:
+            _ensure_metadata_tables(conn)
 
         for table_name in target_tables:
             if table_name not in TABLE_CONTRACTS:
                 raise ValueError(f"Unknown table '{table_name}'. Valid: {list(TABLE_CONTRACTS)}")
             contract = TABLE_CONTRACTS[table_name]
             last_wm = _get_last_watermark(conn, table_name)
-
-            if target_source == "local":
-                batch_df = _extract_from_local(contract, cfg.staging_dir, last_wm)
-            elif target_source == "postgres":
-                batch_df = _extract_from_postgres(contract, cfg.postgres_dsn, last_wm)
-            else:
-                raise ValueError(f"Unsupported source mode: {target_source!r}")
-
+            batch_df = connector.extract(contract, last_watermark=last_wm)
             extracted_count = len(batch_df)
+
             if extracted_count == 0:
+                prev_iso = last_wm.isoformat() if last_wm else None
                 logger.info(
                     "Table '%s': 0 new rows since watermark %s.",
                     table_name,
-                    last_wm.isoformat() if last_wm else "None",
+                    prev_iso or "None",
                 )
                 results[table_name] = LoadResult(
                     table_name=table_name,
                     rows_extracted=0,
                     rows_loaded=0,
-                    previous_watermark=last_wm.isoformat() if last_wm else None,
-                    new_watermark=last_wm.isoformat() if last_wm else None,
+                    previous_watermark=prev_iso,
+                    new_watermark=prev_iso,
+                    dry_run=dry_run,
                 )
                 continue
 
+            new_wm = _compute_new_watermark(batch_df, contract.watermark_col)
+
+            if dry_run:
+                logger.info(
+                    "[DRY-RUN] Table '%s': validated=%d pending rows (candidate_watermark=%s)",
+                    table_name,
+                    extracted_count,
+                    new_wm.isoformat(),
+                )
+                results[table_name] = LoadResult(
+                    table_name=table_name,
+                    rows_extracted=extracted_count,
+                    rows_loaded=0,
+                    previous_watermark=last_wm.isoformat() if last_wm else None,
+                    new_watermark=new_wm.isoformat(),
+                    dry_run=True,
+                )
+                continue
+
+            assert conn is not None
             conn.begin()
             try:
                 loaded_count = _upsert_batch(conn, contract, batch_df)
-                new_wm = pd.Timestamp(batch_df[contract.watermark_col].max())
-                if new_wm.tzinfo is None:
-                    new_wm = new_wm.tz_localize("UTC")
-                else:
-                    new_wm = new_wm.tz_convert("UTC")
-
                 conn.execute(
                     """
                     INSERT INTO raw._etl_watermarks (
@@ -335,7 +281,12 @@ def run_extract_load(
                         rows_loaded = raw._etl_watermarks.rows_loaded + EXCLUDED.rows_loaded,
                         updated_at = EXCLUDED.updated_at;
                     """,
-                    [table_name, new_wm.to_pydatetime(), loaded_count, datetime.now(timezone.utc)],
+                    [
+                        table_name,
+                        new_wm.to_pydatetime(),
+                        loaded_count,
+                        datetime.now(timezone.utc),
+                    ],
                 )
                 conn.commit()
             except Exception:
@@ -355,7 +306,11 @@ def run_extract_load(
                 rows_loaded=loaded_count,
                 previous_watermark=last_wm.isoformat() if last_wm else None,
                 new_watermark=new_wm.isoformat(),
+                dry_run=False,
             )
+    finally:
+        if conn is not None:
+            conn.close()
 
     return results
 
@@ -364,7 +319,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run MetricForge incremental ELT into DuckDB.")
     parser.add_argument(
         "--source",
-        choices=["local", "postgres"],
+        choices=["local", "postgres", "mysql", "rest_api"],
         default=None,
         help="Source system to extract from (default: METRICFORGE_SOURCE_MODE).",
     )
@@ -374,9 +329,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional subset of tables to extract.",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate schemas and compute pending rows without writing to DuckDB.",
+    )
+    parser.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Print a structured JSON summary of load results to stdout.",
+    )
+    parser.add_argument(
+        "--tenant",
+        default=None,
+        help="Optional tenant identifier for isolated workspace DuckDB storage.",
+    )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run_extract_load(source=args.source, tables=args.tables)
+    summary = run_extract_load(
+        source=args.source,
+        tables=args.tables,
+        dry_run=args.dry_run,
+        tenant=args.tenant,
+    )
+    if args.json_summary:
+        print(json.dumps({k: asdict(v) for k, v in summary.items()}, indent=2))
